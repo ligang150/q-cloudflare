@@ -1,0 +1,1019 @@
+"""
+可发货日期计算引擎 - 优化版
+优化点：后台定时预抓取腾讯表格数据到内存缓存，计算时直接读内存
+"""
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, date
+import bisect
+import json
+import os
+import pickle
+import re
+import requests
+import time as time_module
+import threading
+
+BASE_URL = "https://docs.qq.com/openapi/spreadsheet/v3"
+FILE_ID = "DRnhDemRIS25mdnFF"        # 产能数据表（新表格）
+CONFIG_FILE_ID = "DRnhDemRIS25mdnFF"  # 配置表（新表格）
+HTTP = requests.Session()
+# 快速失败配置：无重试，短超时，非阻塞
+adapter = requests.adapters.HTTPAdapter(
+    pool_connections=5, pool_maxsize=10,
+    max_retries=0,
+    pool_block=False
+)
+HTTP.mount('https://', adapter)
+HTTP.mount('http://', adapter)
+
+# 超时配置：5秒平衡速度和可靠性
+_HTTP_TIMEOUT = 5  # 单个请求5秒超时
+
+# 外部注入的token获取函数
+_token_getter = None
+
+
+def set_token_getter(fn):
+    global _token_getter
+    _token_getter = fn
+
+
+def get_headers():
+    if _token_getter:
+        token = _token_getter()
+        if token:
+            return {
+                "Content-Type": "application/json",
+                "Access-Token": token,
+                "Open-Id": os.environ.get("TENCENT_OPEN_ID", os.environ.get("OPEN_ID", "9bc172e5338147d8a35c1438ea8d1577")),
+                "Client-Id": os.environ.get("TENCENT_CLIENT_ID", os.environ.get("CLIENT_ID", "da815d1227294457b43413bdc16e3e90"))
+            }
+    token = os.environ.get("TENCENT_ACCESS_TOKEN", "")
+    if not token:
+        token = os.environ.get("ACCESS_TOKEN", "")
+    return {
+        "Content-Type": "application/json",
+        "Access-Token": token,
+        "Open-Id": os.environ.get("TENCENT_OPEN_ID", os.environ.get("OPEN_ID", "9bc172e5338147d8a35c1438ea8d1577")),
+        "Client-Id": os.environ.get("TENCENT_CLIENT_ID", os.environ.get("CLIENT_ID", "da815d1227294457b43413bdc16e3e90"))
+    }
+
+
+# ========== 预编译正则表达式 ==========
+_DATE_RE_YYYY_MM_DD = re.compile(r'^(\d{4})年(\d{1,2})月(\d{1,2})日$')
+_DATE_RE_MM_DD = re.compile(r'^(\d{1,2})月(\d{1,2})日$')
+_DATE_RE_M_DOT_D = re.compile(r'^(\d{1,2})\.(\d{1,2})$')
+
+# ========== 列字母→索引缓存 ==========
+_COL_INDEX_CACHE = {}
+
+
+def col_letter_to_index(col):
+    if col in _COL_INDEX_CACHE:
+        return _COL_INDEX_CACHE[col]
+    result = 0
+    for c in col:
+        result = result * 26 + (ord(c) - ord('A') + 1)
+    result -= 1
+    _COL_INDEX_CACHE[col] = result
+    return result
+
+
+# 型号配置
+MODEL_CONFIG = {
+    "F5631":  ("000005", 6, "J", "M1", 179),
+    "F3500":  ("000005", 6, "K", "N1", 179),
+    "C210":   ("000003", 4, "AC", "E1", 180),
+    "C220":   ("000003", 4, "AD", "F1", 180),
+    "C230":   ("000003", 4, "AE", "G1", 180),
+    "C240A":  ("000003", 4, "AF", "H1", 180),
+    "C3050A": ("000003", 4, "AG", "I1", 180),
+    "C280":   ("000003", 4, "AH", "J1", 180),
+    "330N":   ("00000a", 3, "H", "I1", 216),
+    "F3600":  ("00000a", 3, "M", "O1", 216),
+    "C204":   ("000006", 4, "AA", "F2", 225),
+    "C307":   ("000006", 4, "AB", "G2", 225),
+    "C305":   ("000006", 4, "AC", "H2", 225),
+    "C310":   ("000006", 4, "AD", "I2", 225),
+    "4110B":  ("000001", 4, "AB", "I2", 185),
+    "5118G":  ("000001", 4, "AD", "L2", 185),
+    "R4110":  ("000001", 4, "AE", "K2", 185),
+    "6001C":  ("000001", 4, "AF", "M2", 185),
+    "R403":   ("000001", 4, "AJ", "AK1", 185),
+    "R6207":  ("000004", 3, "O", "I1", 201),
+    "R6205":  ("000004", 3, "S", "J1", 201),
+    "R6048":  ("000004", 3, "W", "K1", 201),
+    "304铁桶": ("00000c", 3, "I", "L1", 186),
+    "304吨桶": ("00000c", 3, "J", "M1", 186),
+    "350T":   ("000009", 3, "N", "K1", 241),
+    "8001A":  ("000009", 3, "Q", "O1", 241),
+    "INOVOL R8315": ("000004", 3, "AB", "AP1", 180),
+}
+
+
+def parse_cell_value(cell_value):
+    if not cell_value:
+        return ""
+    if "text" in cell_value:
+        return cell_value["text"]
+    if "number" in cell_value:
+        return str(cell_value["number"])
+    if "time" in cell_value:
+        t = cell_value["time"]
+        return f"{t['year']}-{t['month']:02d}-{t['day']:02d}"
+    return ""
+
+
+def read_sheet_range(sheet_id, range_str, file_id=None):
+    fid = file_id if file_id else FILE_ID
+    url = f"{BASE_URL}/files/{fid}/{sheet_id}/{range_str}"
+    try:
+        # 使用Session复用TCP连接，减少并发时的连接建立开销
+        resp = HTTP.get(url, headers=get_headers(), timeout=_HTTP_TIMEOUT)
+        if resp.status_code == 200:
+            data = resp.json()
+            # 检查腾讯API返回的业务错误码
+            if "code" in data and data.get("code") != 0:
+                err_code = data.get("code")
+                err_msg = data.get("message", "unknown error")
+                # 400006 = Authentication Internal Error，通常是Token过期
+                if err_code == 400006 or "Authentication" in err_msg or "auth" in err_msg.lower():
+                    _set_token_status("expired")
+                    print(f"[WARN] Tencent API token expired: {err_code} {err_msg} for {range_str}", flush=True)
+                else:
+                    print(f"[WARN] Tencent API error: {err_code} {err_msg} for {range_str}", flush=True)
+                return {}
+            _set_token_status("ok")
+            return data.get("gridData", {})
+        print(f"[WARN] read_sheet_range HTTP {resp.status_code}: {range_str} {resp.text[:200]}", flush=True)
+    except requests.exceptions.Timeout:
+        print(f"[WARN] read_sheet_range timeout ({_HTTP_TIMEOUT}s): {range_str}", flush=True)
+    except requests.exceptions.ConnectionError as e:
+        print(f"[WARN] read_sheet_range connection error: {e}", flush=True)
+    except requests.exceptions.RequestException as e:
+        print(f"[WARN] read_sheet_range request error: {e}", flush=True)
+    except Exception as e:
+        print(f"[WARN] read_sheet_range unexpected error: {e}", flush=True)
+    return {}
+
+
+def read_single_cell(sheet_id, cell):
+    grid_data = read_sheet_range(sheet_id, f"{cell}:{cell}")
+    rows = grid_data.get("rows", [])
+    if rows:
+        for v in rows[0].get("values", []):
+            cv = v.get("cellValue")
+            if cv:
+                return parse_cell_value(cv)
+    return ""
+
+
+_DATE_FMT1 = "%Y-%m-%d"
+_DATE_FMT2 = "%Y/%m/%d"
+
+
+def parse_date(date_str):
+    s = str(date_str).strip()
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, _DATE_FMT1).date()
+    except ValueError:
+        pass
+    try:
+        return datetime.strptime(s, _DATE_FMT2).date()
+    except ValueError:
+        pass
+    m = _DATE_RE_YYYY_MM_DD.match(s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+    m = _DATE_RE_MM_DD.match(s)
+    if m:
+        try:
+            return date(date.today().year, int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            pass
+    m = _DATE_RE_M_DOT_D.match(s)
+    if m:
+        try:
+            return date(date.today().year, int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            pass
+    return None
+
+
+def parse_number(val):
+    s = str(val).strip() if val else ""
+    if not s:
+        return None
+    try:
+        return float(s)
+    except:
+        pass
+    # 尝试从混合文字中提取第一个数字（如"35吨交xx"→35）
+    m = re.search(r'\d+(?:\.\d+)?', s)
+    if m:
+        try:
+            return float(m.group())
+        except:
+            pass
+    return None
+
+
+# ========== 内存缓存系统（核心优化） ==========
+# 结构: {cache_key: {"data": {...}, "ts": timestamp}}
+_memory_cache = {}
+_memory_cache_lock = threading.RLock()
+
+# 后台预抓取的数据缓存
+_preload_cache = {}
+_preload_cache_lock = threading.RLock()
+
+# Token 状态跟踪："ok" | "expired" | "unknown"
+_token_status = "unknown"
+_token_status_lock = threading.Lock()
+
+# 缓存TTL配置
+CACHE_TTL = 300  # 5分钟（按需缓存）
+PRELOAD_INTERVAL = 150  # 高峰预加载间隔（2.5分钟），低峰900秒（15分钟）
+LOW_TRAFFIC_PRELOAD_INTERVAL = 900  # 低峰预加载间隔（15分钟）
+
+# 按工作表原始A列数据缓存（多个型号共享同一sheet的A列，减少API调用）
+_sheet_date_raw_cache = {}
+_sheet_date_raw_lock = threading.RLock()
+_SHEET_DATE_RAW_TTL = 300  # 5分钟，与预加载缓存一致
+
+
+def _set_token_status(status):
+    global _token_status
+    with _token_status_lock:
+        _token_status = status
+
+
+def get_token_status():
+    with _token_status_lock:
+        return _token_status
+
+
+def _get_from_memory(cache_key):
+    """从内存缓存读取，带锁"""
+    with _memory_cache_lock:
+        if cache_key in _memory_cache:
+            entry = _memory_cache[cache_key]
+            if time_module.time() - entry["ts"] < CACHE_TTL:
+                return entry["data"]
+    return None
+
+
+def _set_memory_cache(cache_key, data):
+    """写入内存缓存，带锁"""
+    with _memory_cache_lock:
+        _memory_cache[cache_key] = {"data": data, "ts": time_module.time()}
+
+
+def _get_preloaded_data(cache_key):
+    """获取后台预抓取的数据"""
+    with _preload_cache_lock:
+        if cache_key in _preload_cache:
+            entry = _preload_cache[cache_key]
+            # 预加载数据有效期更长（2倍间隔）
+            if time_module.time() - entry["ts"] < PRELOAD_INTERVAL * 2:
+                return entry["data"]
+    return None
+
+
+def _set_preload_cache(cache_key, data):
+    """写入后台预抓取缓存"""
+    with _preload_cache_lock:
+        _preload_cache[cache_key] = {"data": data, "ts": time_module.time()}
+
+
+PRELOAD_CACHE_FILE = "/tmp/queue_preload.pkl"
+
+
+def _save_preload_to_disk():
+    try:
+        with _preload_cache_lock:
+            data = {k: v for k, v in _preload_cache.items()}
+        with open(PRELOAD_CACHE_FILE, 'wb') as f:
+            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        print("[disk-cache] saved {} entries".format(len(data)), flush=True)
+    except Exception as e:
+        print(f"[disk-cache] save error: {e}", flush=True)
+
+
+def _load_preload_from_disk():
+    try:
+        if not os.path.exists(PRELOAD_CACHE_FILE):
+            return False
+        with open(PRELOAD_CACHE_FILE, 'rb') as f:
+            data = pickle.load(f)
+        if not data:
+            return False
+        with _preload_cache_lock:
+            _preload_cache.update(data)
+        now = time_module.time()
+        for key in data:
+            entry = data[key]
+            if isinstance(entry, dict) and "data" in entry and "ts" in entry:
+                entry["ts"] = now
+        print("[disk-cache] loaded {} entries".format(len(data)), flush=True)
+        return True
+    except Exception as e:
+        print(f"[disk-cache] load error: {e}", flush=True)
+        return False
+
+
+def _get_sheet_date_raw(sheet_id, start_row, row_count):
+    """获取工作表原始A列数据（多个型号共享）"""
+    cache_key = f"{sheet_id}:{start_row}:{row_count}"
+    with _sheet_date_raw_lock:
+        if cache_key in _sheet_date_raw_cache:
+            entry = _sheet_date_raw_cache[cache_key]
+            if time_module.time() - entry["ts"] < _SHEET_DATE_RAW_TTL:
+                return entry["data"]
+    return None
+
+
+def _set_sheet_date_raw(sheet_id, start_row, row_count, data):
+    """写入工作表原始A列数据"""
+    cache_key = f"{sheet_id}:{start_row}:{row_count}"
+    with _sheet_date_raw_lock:
+        _sheet_date_raw_cache[cache_key] = {"data": data, "ts": time_module.time()}
+
+
+def _read_date_column(sheet_id, start_row, row_count):
+    """读取A列日期数据"""
+    cache_key = f"{sheet_id}:{start_row}"
+    cached = _get_from_memory(cache_key)
+    if cached is not None:
+        return cached
+
+    end_row = start_row + row_count - 1
+    range_str = f"A{start_row}:A{end_row}"
+    grid_data = read_sheet_range(sheet_id, range_str)
+    rows = grid_data.get("rows", [])
+
+    dates = []
+    for row in rows:
+        values = row.get("values", [])
+        if not values:
+            dates.append(None)
+            continue
+        cv = values[0].get("cellValue")
+        if cv:
+            date_val = parse_cell_value(cv)
+            dates.append(parse_date(date_val))
+        else:
+            dates.append(None)
+
+    _set_memory_cache(cache_key, dates)
+    return dates
+
+
+def get_sheet_data(sheet_id, start_row, capacity_col, limit_cell, row_count):
+    """获取工作表数据 - 优先从预加载缓存读取
+    优化：只读取A列（日期）和产能列，避免读取中间列导致数据量过大
+    优化：预加载线程刚启动时，等待最多3秒让预加载完成，避免首次查询从API读取"""
+    cache_key = f"{sheet_id}:{start_row}:{capacity_col}:{limit_cell}"
+
+    # 1. 先检查后台预加载缓存（最快）
+    preloaded = _get_preloaded_data(cache_key)
+    if preloaded is not None:
+        if preloaded.get("date_capacity_map"):
+            return preloaded
+
+    # 2. 如果预加载线程刚启动（12秒内），等待最多10秒让预加载完成
+    # 解决Render实例休眠后唤醒时，预加载线程与请求并行导致缓存未命中的问题
+    if _preload_thread is not None and _preload_thread.is_alive():
+        elapsed = time_module.time() - _preload_start_time
+        if elapsed < 12:
+            wait_time = min(10.0, 12.0 - elapsed)
+            print(f"[get_sheet_data] 预加载线程刚启动({elapsed:.1f}s)，等待{wait_time:.1f}s让预加载完成...", flush=True)
+            time_module.sleep(wait_time)
+            preloaded = _get_preloaded_data(cache_key)
+            if preloaded is not None and preloaded.get("date_capacity_map"):
+                print(f"[get_sheet_data] 等待后命中预加载缓存", flush=True)
+                return preloaded
+
+    # 3. 再检查按需缓存
+    cached = _get_from_memory(cache_key)
+    if cached is not None:
+        return cached
+
+    # 4. 从腾讯API读取（三列并行读取，减少等待时间）
+    # 优化：日期列、产能列、上限日期并发读取，首次计算速度提升约60%
+    end_row = start_row + row_count - 1
+
+    def _read_date():
+        date_rows = _get_sheet_date_raw(sheet_id, start_row, row_count)
+        if date_rows is None:
+            date_range = f"A{start_row}:A{end_row}"
+            date_grid = read_sheet_range(sheet_id, date_range)
+            date_rows = date_grid.get("rows", [])
+            _set_sheet_date_raw(sheet_id, start_row, row_count, date_rows)
+        return date_rows
+
+    def _read_cap():
+        cap_range = f"{capacity_col}{start_row}:{capacity_col}{end_row}"
+        cap_grid = read_sheet_range(sheet_id, cap_range)
+        return cap_grid.get("rows", [])
+
+    def _read_limit():
+        return _read_limit_date(sheet_id, limit_cell)
+
+    # 并发读取三列数据
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        date_future = executor.submit(_read_date)
+        cap_future = executor.submit(_read_cap)
+        limit_future = executor.submit(_read_limit)
+        date_rows = date_future.result()
+        cap_rows = cap_future.result()
+        limit_date = limit_future.result()
+
+    date_capacity_map = {}
+    dates_cached = []
+
+    max_rows = max(len(date_rows), len(cap_rows))
+    for i in range(max_rows):
+        d = None
+        # 从日期列获取日期
+        if i < len(date_rows):
+            date_values = date_rows[i].get("values", [])
+            if date_values:
+                cv = date_values[0].get("cellValue")
+                if cv:
+                    date_val = parse_cell_value(cv)
+                    d = parse_date(date_val)
+        dates_cached.append(d)
+
+        # 从产能列获取产能
+        if d is not None and i < len(cap_rows):
+            cap_values = cap_rows[i].get("values", [])
+            if cap_values:
+                cv = cap_values[0].get("cellValue")
+                if cv:
+                    cap_str = parse_cell_value(cv)
+                    cap_val = parse_number(cap_str)
+                    if cap_val is not None:
+                        date_capacity_map[d] = cap_val
+
+    # 更新A列缓存
+    date_col_cache_key = f"{sheet_id}:{start_row}"
+    _set_memory_cache(date_col_cache_key, dates_cached)
+
+    result = {
+        "date_capacity_map": date_capacity_map,
+        "limit_date": limit_date
+    }
+
+    if date_capacity_map:
+        result["sorted_dates"] = sorted(date_capacity_map.keys())
+        result["capacities"] = [date_capacity_map[d] for d in result["sorted_dates"]]
+
+    _set_memory_cache(cache_key, result)
+    return result
+
+
+# 上限日期缓存
+_limit_date_cache = {}
+_LIMIT_DATE_CACHE_TTL = 300  # 5分钟
+
+# 计算结果缓存（型号+吨位+期望日期 → 结果）
+_calc_result_cache = {}
+_calc_result_cache_lock = threading.Lock()
+_CALC_RESULT_CACHE_TTL = 300  # 5分钟，与预加载间隔匹配
+
+# 空行缓存
+_empty_row_cache = {"row": 0, "timestamp": 0}
+
+
+def _read_limit_date(sheet_id, limit_cell):
+    cache_key = f"{sheet_id}:{limit_cell}"
+    now = time_module.time()
+
+    if cache_key in _limit_date_cache:
+        data, ts = _limit_date_cache[cache_key]
+        if now - ts < _LIMIT_DATE_CACHE_TTL:
+            return data
+
+    limit_date_str = read_single_cell(sheet_id, limit_cell)
+    limit_date = parse_date(limit_date_str)
+
+    _limit_date_cache[cache_key] = (limit_date, now)
+    return limit_date
+
+
+# 配置表缓存
+_model_config_cache = {}
+_model_config_cache_time = 0
+MODEL_CONFIG_CACHE_TTL = 600  # 10分钟
+
+
+def _load_model_configs_from_sheet():
+    global _model_config_cache, _model_config_cache_time
+
+    now = time_module.time()
+    if _model_config_cache and (now - _model_config_cache_time < MODEL_CONFIG_CACHE_TTL):
+        return _model_config_cache
+
+    config_sheet_id = "dc53jt"
+    grid_data = read_sheet_range(config_sheet_id, "A2:F200", file_id=CONFIG_FILE_ID)
+    rows = grid_data.get("rows", [])
+
+    configs = {}
+    for row in rows:
+        values = row.get("values", [])
+        if len(values) < 6:
+            continue
+        cells = []
+        for v in values[:6]:
+            cv = v.get("cellValue")
+            cells.append(parse_cell_value(cv) if cv else "")
+
+        model_name = cells[0].strip()
+        if not model_name:
+            continue
+        try:
+            sheet_id = cells[1].strip()
+            if sheet_id.isdigit() and len(sheet_id) < 6:
+                sheet_id = sheet_id.zfill(6)
+            start_row = int(cells[2])
+            capacity_col = cells[3].strip()
+            limit_cell = cells[4].strip()
+            row_count = int(cells[5])
+            configs[model_name] = (sheet_id, start_row, capacity_col, limit_cell, row_count)
+        except (ValueError, IndexError):
+            continue
+
+    _model_config_cache = configs
+    _model_config_cache_time = now
+    return configs
+
+
+def _get_model_config(model):
+    if model in MODEL_CONFIG:
+        return MODEL_CONFIG[model]
+    sheet_configs = _load_model_configs_from_sheet()
+    if model in sheet_configs:
+        return sheet_configs[model]
+    return None
+
+
+def _do_calculate_delivery_date(model, tonnage_str, expected_date_str, occupied_capacity=None,
+                                 original_queue_date_str=None, original_tonnage_str=None):
+    """
+    计算可发货日期
+    参数:
+        model: 型号
+        tonnage_str: 吨位
+        expected_date_str: 期望发货日期
+        occupied_capacity: 已占用产能（预留参数）
+        original_queue_date_str: 原排队日期（修改排队时使用，用于产能补偿）
+        original_tonnage_str: 原订单吨位（修改排队时使用，用于产能补偿）
+    """
+    config = _get_model_config(model)
+    if not config:
+        return "请联系商务支持", f"型号 {model} 暂无排产数据，请检查型号是否正确"
+
+    tonnage = parse_number(tonnage_str)
+    if tonnage is None or tonnage <= 0:
+        return "", "吨位不能为空或无效"
+
+    expected_date = parse_date(expected_date_str)
+    if expected_date is None:
+        return "", f"期望发货日期格式无效: {expected_date_str}"
+
+    sheet_id, start_row, capacity_col, limit_cell, row_count = config
+
+    sheet_data = get_sheet_data(sheet_id, start_row, capacity_col, limit_cell, row_count)
+    date_capacity_map = sheet_data["date_capacity_map"]
+    limit_date = sheet_data["limit_date"]
+
+    if not date_capacity_map:
+        cache_key = f"{sheet_id}:{start_row}:{capacity_col}:{limit_cell}"
+        _memory_cache.pop(cache_key, None)
+        _preload_cache.pop(cache_key, None)
+        print(f"[calc] 型号{model}工作表数据为空 sheet={sheet_id} col={capacity_col}，可能是腾讯Token过期或网络问题", flush=True)
+        return "请联系商务支持", "排产数据读取失败，请稍后重试或联系管理员检查Token"
+
+    if limit_date is None:
+        if date_capacity_map:
+            limit_date = max(date_capacity_map.keys())
+        else:
+            return "请联系商务支持", "上限日期未设置且无排产数据"
+
+    sorted_dates = sheet_data.get("sorted_dates")
+    capacities = sheet_data.get("capacities")
+
+    if sorted_dates is None or capacities is None:
+        sorted_dates = sorted(date_capacity_map.keys())
+        capacities = [date_capacity_map[d] for d in sorted_dates]
+
+    # ========== 修改排队时的产能补偿逻辑 ==========
+    # 如果有原排队日期和原吨位，将原排队日期及之后每天的产能加上原吨位
+    # 原因：已排队的订单已从相应日期的产能中减出，修改排队时需要先把这部分产能加回来
+    original_queue_date = parse_date(original_queue_date_str) if original_queue_date_str else None
+    original_tonnage = parse_number(original_tonnage_str) if original_tonnage_str else None
+
+    if original_queue_date and original_tonnage and original_tonnage > 0:
+        # 复制一份产能数组用于计算，不影响原始缓存数据
+        capacities = list(capacities)
+        # 找到原排队日期在sorted_dates中的位置
+        orig_idx = bisect.bisect_left(sorted_dates, original_queue_date)
+        # 将原排队日期及之后（到上限日期）的所有产能加上原吨位
+        limit_idx = bisect.bisect_right(sorted_dates, limit_date) - 1
+        for k in range(orig_idx, min(limit_idx + 1, len(capacities))):
+            capacities[k] += original_tonnage
+    # ===========================================
+
+    i = bisect.bisect_left(sorted_dates, expected_date)
+    if i >= len(sorted_dates):
+        return "请联系商务支持", "请联系商务支持"
+
+    j = bisect.bisect_right(sorted_dates, limit_date) - 1
+    if j < i:
+        return "请联系商务支持", "请联系商务支持"
+
+    suffix_min = capacities[j]
+    result_idx = -1
+    for k in range(j, i - 1, -1):
+        cap = capacities[k]
+        suffix_min = min(cap, suffix_min)
+        if suffix_min >= tonnage:
+            result_idx = k
+        else:
+            break
+
+    if result_idx < 0:
+        return "请联系商务支持", "请联系商务支持"
+
+    result_date = sorted_dates[result_idx]
+
+    if result_date == expected_date:
+        return expected_date_str, ""
+    return result_date.strftime("%Y-%m-%d"), ""
+
+
+def calculate_delivery_date(model, tonnage_str, expected_date_str, occupied_capacity=None,
+                            original_queue_date_str=None, original_tonnage_str=None):
+    """计算可发货日期（带计算结果缓存）
+    参数:
+        original_queue_date_str: 原排队日期（修改排队时使用）
+        original_tonnage_str: 原订单吨位（修改排队时使用）
+    """
+    # 1. 计算结果缓存快速路径
+    # 注意：修改排队时有原订单参数时，缓存key需要包含这些参数，避免与创建订单的缓存混淆
+    has_original = bool(original_queue_date_str and original_tonnage_str)
+    if has_original:
+        cache_key = f"{model}:{tonnage_str}:{expected_date_str}:edit:{original_queue_date_str}:{original_tonnage_str}"
+    else:
+        cache_key = f"{model}:{tonnage_str}:{expected_date_str}"
+
+    now = time_module.time()
+    with _calc_result_cache_lock:
+        if cache_key in _calc_result_cache:
+            entry = _calc_result_cache[cache_key]
+            if now - entry["ts"] < _CALC_RESULT_CACHE_TTL:
+                return entry["result"]
+
+    # 2. 实际计算
+    result = _do_calculate_delivery_date(
+        model, tonnage_str, expected_date_str, occupied_capacity,
+        original_queue_date_str, original_tonnage_str
+    )
+
+    # 3. 写入缓存（仅成功计算时缓存；修改排队的结果也缓存，因为同一订单多次修改时可能重复计算）
+    if result[0]:
+        with _calc_result_cache_lock:
+            _calc_result_cache[cache_key] = {"result": result, "ts": now}
+
+    return result
+
+
+def clear_cache():
+    global _model_config_cache_time
+    _memory_cache.clear()
+    _preload_cache.clear()
+    _limit_date_cache.clear()
+    _model_config_cache.clear()
+    _model_config_cache_time = 0
+    with _sheet_date_raw_lock:
+        _sheet_date_raw_cache.clear()
+
+
+# ========== 后台预抓取线程 ==========
+_preload_thread = None
+_preload_stop_event = threading.Event()
+_preload_start_time = 0  # 预加载线程启动时间戳，用于判断是否需要等待
+
+
+def _preload_single_model(model, config):
+    """预抓取单个型号的产能数据
+    优化：同一个工作表的A列被多个型号共享，优先从缓存读取
+    优化：日期列、产能列、上限日期并发读取"""
+    try:
+        sheet_id, start_row, capacity_col, limit_cell, row_count = config
+        cache_key = f"{sheet_id}:{start_row}:{capacity_col}:{limit_cell}"
+
+        # 检查是否已有较新的预加载数据
+        existing = _get_preloaded_data(cache_key)
+        if existing is not None:
+            return True, model, "已有缓存"
+
+        end_row = start_row + row_count - 1
+
+        def _read_date():
+            date_rows = _get_sheet_date_raw(sheet_id, start_row, row_count)
+            if date_rows is None:
+                date_range = f"A{start_row}:A{end_row}"
+                date_grid = read_sheet_range(sheet_id, date_range)
+                date_rows = date_grid.get("rows", [])
+                _set_sheet_date_raw(sheet_id, start_row, row_count, date_rows)
+            return date_rows
+
+        def _read_cap():
+            cap_range = f"{capacity_col}{start_row}:{capacity_col}{end_row}"
+            cap_grid = read_sheet_range(sheet_id, cap_range)
+            return cap_grid.get("rows", [])
+
+        def _read_limit():
+            return _read_limit_date(sheet_id, limit_cell)
+
+        # 并发读取三列数据
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            date_future = executor.submit(_read_date)
+            cap_future = executor.submit(_read_cap)
+            limit_future = executor.submit(_read_limit)
+            date_rows = date_future.result()
+            cap_rows = cap_future.result()
+            limit_date = limit_future.result()
+
+        if not date_rows and not cap_rows:
+            return False, model, "数据为空"
+
+        date_capacity_map = {}
+        dates_cached = []
+
+        max_rows = max(len(date_rows), len(cap_rows))
+        for i in range(max_rows):
+            d = None
+            if i < len(date_rows):
+                date_values = date_rows[i].get("values", [])
+                if date_values:
+                    cv = date_values[0].get("cellValue")
+                    if cv:
+                        date_val = parse_cell_value(cv)
+                        d = parse_date(date_val)
+            dates_cached.append(d)
+
+            if d is not None and i < len(cap_rows):
+                cap_values = cap_rows[i].get("values", [])
+                if cap_values:
+                    cv = cap_values[0].get("cellValue")
+                    if cv:
+                        cap_str = parse_cell_value(cv)
+                        cap_val = parse_number(cap_str)
+                        if cap_val is not None:
+                            date_capacity_map[d] = cap_val
+
+        result = {
+            "date_capacity_map": date_capacity_map,
+            "limit_date": limit_date
+        }
+
+        if date_capacity_map:
+            result["sorted_dates"] = sorted(date_capacity_map.keys())
+            result["capacities"] = [date_capacity_map[d] for d in result["sorted_dates"]]
+
+        _set_preload_cache(cache_key, result)
+        date_col_cache_key = f"{sheet_id}:{start_row}"
+        _set_memory_cache(date_col_cache_key, dates_cached)
+
+        return True, model, ""
+    except Exception as e:
+        return False, model, str(e)
+
+
+def _build_sheet_groups():
+    """将型号按工作表分组，用于批量读取。返回 {sheet_id: [(model, config), ...]}"""
+    groups = {}
+    for model, config in MODEL_CONFIG.items():
+        sheet_id = config[0]
+        if sheet_id not in groups:
+            groups[sheet_id] = []
+        groups[sheet_id].append((model, config))
+    return groups
+
+
+def _preload_sheet_batch(sheet_id, models):
+    """批量预加载一个工作表上的所有型号（1次API读全量产能列 + 1次日期列 + 1次上限日期列）
+    API调用从 N×3 降至 3 次（N为同工作表中的型号数）"""
+    min_start = min(c[1] for _, c in models)
+    max_row_count = max(c[4] for _, c in models)
+    max_end = min_start + max_row_count - 1
+
+    date_rows = _get_sheet_date_raw(sheet_id, min_start, max_row_count)
+    if date_rows is None:
+        date_range = f"A{min_start}:A{max_end}"
+        date_grid = read_sheet_range(sheet_id, date_range)
+        date_rows = date_grid.get("rows", [])
+        _set_sheet_date_raw(sheet_id, min_start, max_row_count, date_rows)
+
+    cols = sorted(set(c[2] for _, c in models), key=col_letter_to_index)
+    first_col = cols[0]
+    last_col = cols[-1]
+    cap_range = f"{first_col}{min_start}:{last_col}{max_end}"
+    cap_grid = read_sheet_range(sheet_id, cap_range)
+    cap_rows = cap_grid.get("rows", [])
+
+    col_indices = {col: col_letter_to_index(col) for col in cols}
+    first_col_idx = col_letter_to_index(first_col)
+
+    results = {}
+    for model, config in models:
+        _, start_row, capacity_col, limit_cell, row_count = config
+        cache_key = f"{sheet_id}:{start_row}:{capacity_col}:{limit_cell}"
+
+        existing = _get_preloaded_data(cache_key)
+        if existing is not None:
+            results[model] = True
+            continue
+
+        offset = start_row - min_start
+        cap_col_offset = col_indices[capacity_col] - first_col_idx
+
+        date_capacity_map = {}
+        dates_cached = []
+        end_offset = offset + row_count
+
+        for i in range(max(len(date_rows), len(cap_rows))):
+            d = None
+            if i < len(date_rows) and i < end_offset:
+                date_values = date_rows[i].get("values", [])
+                if date_values:
+                    cv = date_values[0].get("cellValue")
+                    if cv:
+                        date_val = parse_cell_value(cv)
+                        d = parse_date(date_val)
+            dates_cached.append(d)
+
+            if d is not None and i < len(cap_rows) and i < end_offset and offset <= i:
+                cap_values = cap_rows[i].get("values", [])
+                if cap_col_offset < len(cap_values):
+                    cv = cap_values[cap_col_offset].get("cellValue")
+                    if cv:
+                        cap_str = parse_cell_value(cv)
+                        cap_val = parse_number(cap_str)
+                        if cap_val is not None:
+                            date_capacity_map[d] = cap_val
+
+        limit_date = None
+        if limit_cell in _limit_date_cache:
+            limit_date, _ = _limit_date_cache[limit_cell]
+        else:
+            limit_date_str = read_single_cell(sheet_id, limit_cell)
+            limit_date = parse_date(limit_date_str)
+            _limit_date_cache[limit_cell] = (limit_date, time_module.time())
+
+        if date_capacity_map:
+            result = {
+                "date_capacity_map": date_capacity_map,
+                "limit_date": limit_date,
+                "sorted_dates": sorted(date_capacity_map.keys()),
+                "capacities": [date_capacity_map[d] for d in sorted(date_capacity_map.keys())]
+            }
+            _set_preload_cache(cache_key, result)
+            date_col_cache_key = f"{sheet_id}:{start_row}"
+            _set_memory_cache(date_col_cache_key, dates_cached)
+            results[model] = True
+        else:
+            results[model] = False
+
+    return results
+
+
+def _preload_all_models():
+    """预抓取所有型号的产能数据到内存 - 按工作表批量读取，API调用从75次降至约24次"""
+    sheet_groups = _build_sheet_groups()
+    total = len(MODEL_CONFIG)
+    print(f"[preload] 开始预抓取 {total} 个型号（{len(sheet_groups)} 个工作表批处理，并发{len(sheet_groups)}工作表）...", flush=True)
+
+    success = 0
+    errors = []
+
+    with ThreadPoolExecutor(max_workers=min(len(sheet_groups), 8)) as executor:
+        futures = {
+            executor.submit(_preload_sheet_batch, sheet_id, models): sheet_id
+            for sheet_id, models in sheet_groups.items()
+        }
+        for future in as_completed(futures):
+            sheet_id = futures[future]
+            try:
+                results = future.result()
+                for model, ok in results.items():
+                    if ok:
+                        success += 1
+                    else:
+                        errors.append(f"{model}: 数据为空")
+                        print(f"[preload] {model} 数据为空", flush=True)
+            except Exception as e:
+                errors.append(f"工作表{sheet_id}: {e}")
+                print(f"[preload] 工作表{sheet_id} 异常: {e}", flush=True)
+
+    print(f"[preload] 预抓取完成: {success}/{total} 个型号", flush=True)
+    if errors:
+        print(f"[preload] 失败详情: {errors[:5]}", flush=True)
+    return success
+
+
+def _preload_worker():
+    first_run = True
+    while not _preload_stop_event.is_set():
+        try:
+            _preload_all_models()
+            _save_preload_to_disk()
+            if first_run:
+                print("[preload] 启动时首次预加载完成", flush=True)
+                first_run = False
+        except Exception as e:
+            print(f"[preload] 预抓取异常: {e}", flush=True)
+
+        hour = datetime.now().hour
+        wait_seconds = PRELOAD_INTERVAL if 7 <= hour < 22 else LOW_TRAFFIC_PRELOAD_INTERVAL
+        print(f"[preload] 下次预加载等待 {wait_seconds} 秒（当前北京时间 {hour} 点）", flush=True)
+        _preload_stop_event.wait(wait_seconds)
+
+
+def start_preload_thread():
+    """启动后台预抓取线程（先尝试从磁盘缓存加载）"""
+    global _preload_thread, _preload_start_time
+    if _preload_thread is not None and _preload_thread.is_alive():
+        return
+
+    _load_preload_from_disk()
+    _preload_stop_event.clear()
+    _preload_start_time = time_module.time()
+    _preload_thread = threading.Thread(target=_preload_worker, daemon=True)
+    _preload_thread.start()
+    print("[preload] 后台预抓取线程已启动", flush=True)
+
+
+def stop_preload_thread():
+    """停止后台预抓取线程"""
+    global _preload_thread
+    if _preload_thread is not None:
+        _preload_stop_event.set()
+        _preload_thread.join(timeout=5)
+        _preload_thread = None
+
+
+def refresh_capacity_data():
+    """手动刷新产能数据：清除所有缓存并重新预加载所有型号
+    返回 (success_count, total_count, error_msg, token_status)"""
+    import time as _time
+    now = _time.time()
+
+    # 重置token状态
+    _set_token_status("unknown")
+
+    # 1. 清除内存缓存
+    with _memory_cache_lock:
+        _memory_cache.clear()
+        print(f"[refresh] 内存缓存已清除", flush=True)
+
+    # 2. 清除预加载缓存
+    with _preload_cache_lock:
+        _preload_cache.clear()
+        print(f"[refresh] 预加载缓存已清除", flush=True)
+
+    # 3. 清除上限日期缓存
+    _limit_date_cache.clear()
+    print(f"[refresh] 上限日期缓存已清除", flush=True)
+
+    # 4. 清除计算结果缓存
+    _calc_result_cache.clear()
+    print(f"[refresh] 计算结果缓存已清除", flush=True)
+
+    # 5. 清除空行缓存
+    global _empty_row_cache
+    _empty_row_cache = {"row": 0, "timestamp": 0}
+    print(f"[refresh] 空行缓存已清除", flush=True)
+
+    # 6. 重新预加载所有型号
+    print(f"[refresh] 开始重新预加载 {len(MODEL_CONFIG)} 个型号...", flush=True)
+    try:
+        success = _preload_all_models()
+        _save_preload_to_disk()
+        token_status = get_token_status()
+        print(f"[refresh] 刷新完成，成功加载 {success} 个型号，token状态={token_status}", flush=True)
+        return success, len(MODEL_CONFIG), "", token_status
+    except Exception as e:
+        err_msg = str(e)
+        token_status = get_token_status()
+        print(f"[refresh] 刷新异常: {e}，token状态={token_status}", flush=True)
+        return 0, len(MODEL_CONFIG), err_msg, token_status
